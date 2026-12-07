@@ -12,6 +12,11 @@ on:
 jobs:
   guardrails-and-tests:
     runs-on: ubuntu-latest
+    env:
+      OPENAI_API_KEY: "ci-dummy-key"
+      CLOUDFLARE_API_TOKEN: "ci-dummy-token"
+      CLOUDFLARE_ACCOUNT_ID: "ci-dummy-account"
+      JWT_SECRET_KEY: "ci-dummy-jwt-secret"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
