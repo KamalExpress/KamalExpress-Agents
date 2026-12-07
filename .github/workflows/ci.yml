@@ -15,6 +15,7 @@ jobs:
     env:
       OPENAI_API_KEY: "ci-dummy-key"
       CLOUDFLARE_API_TOKEN: "ci-dummy-token"
+      CLOUDFLARE_WORKER_AI_TOKEN: "ci-dummy-token"
       CLOUDFLARE_ACCOUNT_ID: "ci-dummy-account"
       JWT_SECRET_KEY: "ci-dummy-jwt-secret"
     steps:
