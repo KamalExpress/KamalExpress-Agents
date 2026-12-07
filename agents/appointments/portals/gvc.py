@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html as html_lib
 import json
 import logging
 import os
@@ -332,6 +333,9 @@ class GVCPortalDriver:
         self.cdp_connected: bool = False
         self.last_search_status: Dict[str, Any] = {"status": "INITIAL", "code": 0, "error": None}
         self.last_telemetry: Dict[str, Any] = {}
+        self._gvc_user_id: Optional[str] = None
+        self._cached_profile_fields: Optional[Dict[str, Any]] = None
+        self._synced_vac_id: Optional[str] = None
 
     # ── Multi-Source Session Management ─────────────────────────
 
@@ -349,8 +353,12 @@ class GVCPortalDriver:
         `gvc_sessions` table, preventing cross-worker JWT/cookie collisions.
         """
         self._strict_isolation = bool(strict_isolation)
-        self._bound_account_id = account_id
         clean_tok = (bearer_token or "").replace("Bearer ", "").strip() or None
+        if account_id != self._bound_account_id or (clean_tok and clean_tok != self._bearer_token):
+            self._gvc_user_id = None
+            self._cached_profile_fields = None
+            self._synced_vac_id = None
+        self._bound_account_id = account_id
         self._bearer_token = clean_tok
         if isinstance(cookies, dict):
             self._session_cookies = dict(cookies)
@@ -1100,3 +1108,191 @@ class GVCPortalDriver:
             visa_type=str(app_type),
             message=f"Booking submission failed after {max_retries} attempts: {clean_portal_error_text(last_error)}",
         )
+
+    @staticmethod
+    def _parse_user_profile_html(html_text: str) -> Dict[str, Any]:
+        """
+        Parse the GVC Manage Account HTML form (`POST /user/{user_id}`) to extract
+        existing profile fields verbatim so only `vac` (and `timezone`) are mutated on PUT.
+        """
+        if not html_text:
+            return {}
+
+        def _extract_input(field_name: str) -> str:
+            pat = re.compile(
+                rf"<input\b[^>]*\bname=[\"']{re.escape(field_name)}[\"'][^>]*>",
+                re.IGNORECASE | re.DOTALL,
+            )
+            m = pat.search(html_text)
+            if not m:
+                return ""
+            val_m = re.search(r"\bvalue=[\"']([^\"']*)[\"']", m.group(0), re.IGNORECASE)
+            return html_lib.unescape(val_m.group(1)).strip() if val_m else ""
+
+        def _extract_select(field_id: str) -> str:
+            pat = re.compile(
+                rf"<select\b[^>]*\bid=[\"']{re.escape(field_id)}[\"'][^>]*>(.*?)</select>",
+                re.IGNORECASE | re.DOTALL,
+            )
+            m = pat.search(html_text)
+            if not m:
+                return ""
+            body = m.group(1)
+            opt_m = re.search(
+                r"<option\b[^>]*\bselected(?:=[\"'][^\"']*[\"'])?[^>]*>",
+                body,
+                re.IGNORECASE,
+            )
+            if not opt_m:
+                return ""
+            val_m = re.search(r"\bvalue=[\"']([^\"']*)[\"']", opt_m.group(0), re.IGNORECASE)
+            return html_lib.unescape(val_m.group(1)).strip() if val_m else ""
+
+        user_id = _extract_input("id")
+        country_id = _extract_select("country") or "19"
+        vac_id = _extract_select("vac")
+        language = _extract_select("language") or "en"
+        tz = _extract_select("timezone") or "Asia/Karachi"
+        prefix_id = _extract_select("phonenumberprefix") or "197"
+
+        return {
+            "id": user_id,
+            "firstname": _extract_input("firstname"),
+            "lastname": _extract_input("lastname"),
+            "email": _extract_input("email"),
+            "country": {"id": country_id},
+            "vac": {"id": vac_id},
+            "language": language,
+            "timezone": tz,
+            "phonenumberprefix": {"id": prefix_id},
+            "phonenumber": _extract_input("phonenumber"),
+        }
+
+    async def ensure_account_vac(self, target_vac_id: str) -> Dict[str, Any]:
+        """
+        Lazily synchronize the authenticated GVC account's profile VAC to `target_vac_id`
+        (`137` Islamabad or `138` Lahore) using the verified HAR wire contract:
+          1. POST /auth/theme -> extract `/user/{user_id}`
+          2. POST /user/{user_id} -> read existing fields verbatim (only `vac` changes)
+          3. GET /api/v1/vac/{vac_id}/timezone -> resolve VAC timezone
+          4. PUT /api/v1/user -> update `vac: {"id": target_vac_id}` (zero OTP, zero CAPTCHA)
+        """
+        vac_str = str(target_vac_id or "").strip()
+        if vac_str not in ("137", "138"):
+            return {"success": False, "error": f"Invalid Pakistan GVC VAC ID: {vac_str}"}
+
+        self._load_active_session_from_db()
+        if not self._bearer_token:
+            return {"success": False, "error": "No active GVC session token for VAC sync"}
+
+        if self._synced_vac_id == vac_str:
+            return {"success": True, "already_synced": True, "vac_id": vac_str}
+
+        proxy = self.proxy_manager.ensure_healthy_proxy(self._session_proxy)
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        headers = self._get_headers()
+
+        async def _req_with_waf(method: str, path: str, json_payload: Optional[dict] = None) -> tuple[int, str, Optional[dict]]:
+            full_url = f"{self.base_url}{path}"
+            resp_status = 0
+            resp_text = ""
+            resp_json = None
+            async with AsyncSession(impersonate="chrome120") as session:
+                if method == "GET":
+                    resp = await session.get(full_url, headers=headers, cookies=self._session_cookies, proxies=proxies, timeout=20)
+                elif method == "PUT":
+                    resp = await session.put(full_url, json=json_payload, headers=headers, cookies=self._session_cookies, proxies=proxies, timeout=20)
+                else:
+                    resp = await session.post(full_url, json=json_payload, headers=headers, cookies=self._session_cookies, proxies=proxies, timeout=20)
+                resp_status = resp.status_code
+                resp_text = (resp.text or "").strip()
+                try:
+                    resp_json = resp.json()
+                except Exception:
+                    resp_json = None
+
+            is_waf = resp_status in (403, 472) or "_incapsula_resource" in resp_text.lower()
+            if is_waf:
+                bw = await asyncio.to_thread(
+                    run_stealth_browser_fetch,
+                    self.base_url,
+                    method,
+                    path,
+                    json_payload,
+                    self._bearer_token,
+                    proxy,
+                    False,
+                )
+                if bw.get("cookies"):
+                    self._session_cookies.update(bw["cookies"])
+                resp_status = int(bw.get("status") or 0)
+                resp_text = (bw.get("text") or "").strip()
+                resp_json = bw.get("json")
+                if resp_json is None and resp_text:
+                    try:
+                        resp_json = json.loads(resp_text)
+                    except Exception:
+                        resp_json = None
+            return resp_status, resp_text, resp_json
+
+        try:
+            # 1. Discover numeric GVC user_id once per session from POST /auth/theme
+            if not self._gvc_user_id:
+                st, txt, _ = await _req_with_waf("POST", "/auth/theme")
+                m = re.search(r"/user/(\d+)", txt or "")
+                if not m:
+                    return {"success": False, "error": f"Could not extract GVC user_id from /auth/theme (HTTP {st})"}
+                self._gvc_user_id = m.group(1)
+
+            # 2. Fetch existing profile fields verbatim once per session from POST /user/{user_id}
+            if not self._cached_profile_fields:
+                st, html_body, _ = await _req_with_waf("POST", f"/user/{self._gvc_user_id}")
+                if st != 200 or not html_body:
+                    return {"success": False, "error": f"Failed to load GVC profile /user/{self._gvc_user_id} (HTTP {st})"}
+                parsed = self._parse_user_profile_html(html_body)
+                if not parsed.get("id"):
+                    parsed["id"] = self._gvc_user_id
+                if not parsed.get("email"):
+                    parsed["email"] = decode_jwt_subject(self._bearer_token) or ""
+                self._cached_profile_fields = parsed
+
+            current_vac = str((self._cached_profile_fields.get("vac") or {}).get("id") or "")
+            if current_vac == vac_str:
+                self._synced_vac_id = vac_str
+                return {"success": True, "already_synced": True, "vac_id": vac_str, "user_id": self._gvc_user_id}
+
+            # 3. Resolve timezone for target VAC
+            tz_value = self._cached_profile_fields.get("timezone") or "Asia/Karachi"
+            tz_st, _, tz_json = await _req_with_waf("GET", f"/api/v1/vac/{vac_str}/timezone")
+            if tz_st == 200 and isinstance(tz_json, dict) and tz_json.get("returnobject"):
+                tz_value = str(tz_json["returnobject"]).strip()
+
+            # 4. PUT /api/v1/user mutating ONLY vac (and timezone); all other fields unchanged
+            put_payload = dict(self._cached_profile_fields)
+            put_payload["id"] = str(put_payload.get("id") or self._gvc_user_id)
+            put_payload["vac"] = {"id": vac_str}
+            put_payload["timezone"] = tz_value
+
+            put_st, put_txt, put_json = await _req_with_waf("PUT", "/api/v1/user", json_payload=put_payload)
+            if put_st == 200 and isinstance(put_json, dict) and str(put_json.get("code") or "").upper() == "SUCCESS":
+                self._synced_vac_id = vac_str
+                self._cached_profile_fields["vac"] = {"id": vac_str}
+                self._cached_profile_fields["timezone"] = tz_value
+                logger.info(
+                    f"[gvc] [SUCCESS] Lazily switched account profile (user_id={self._gvc_user_id}) "
+                    f"to VAC {vac_str} ({GVC_VACS.get(vac_str, {}).get('name', vac_str)}) via PUT /api/v1/user."
+                )
+                return {
+                    "success": True,
+                    "vac_id": vac_str,
+                    "user_id": self._gvc_user_id,
+                    "timezone": tz_value,
+                    "message": put_json.get("message") or "Profile updated",
+                }
+
+            err_msg = (put_json or {}).get("message") if isinstance(put_json, dict) else clean_portal_error_text(put_txt)
+            logger.warning(f"[gvc] [WARNING] Lazy VAC sync to VAC {vac_str} failed (HTTP {put_st}): {err_msg}")
+            return {"success": False, "error": f"PUT /api/v1/user failed (HTTP {put_st}): {err_msg}"}
+        except Exception as err:
+            logger.warning(f"[gvc] [WARNING] Lazy VAC sync exception for VAC {vac_str}: {err}")
+            return {"success": False, "error": str(err)}

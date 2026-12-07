@@ -576,7 +576,7 @@ async def test_scaled_5_workers_simultaneous_e2e():
     ts_tag = str(int(time.time() * 1000))[-5:]
 
     # Use unique visa_type tag for test isolation in shared SQLite DB
-    test_visa = f"9{ts_tag[-2:]}"
+    test_visa = f"9{ts_tag}"
     clients = [
         get_client_by_id(add_client(ClientProfile(
             first_name=f"SCALE{i}",
@@ -721,3 +721,416 @@ def test_service_guard_halts_on_zero_active_proxies_and_recovers():
         service_guard._proxy_ok = prev_proxy_ok
         service_guard._proxy_reason = prev_proxy_reason
         service_guard._capsolver_ok = prev_cap_ok
+
+
+# ── Step 10: January 2027 Drop Strategy Tests ─────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_multi_slot_candidate_fallback_single_otp():
+    """
+    When Slot #1 rejects with 'Slot already taken', execute_booking() MUST:
+      1. Trigger OTP exactly ONCE (reusing the same valid 5-min OTP).
+      2. Mark Slot #1 consumed and reserve Slot #2 from SlotDiscoveryCache.
+      3. Succeed on Slot #2 with zero extra SMS triggers.
+    """
+    init_db()
+    ts_tag = str(int(time.time() * 1000))[-6:]
+    phone = f"0333{ts_tag}"
+    cid = add_client(ClientProfile(
+        first_name="FALLBACK",
+        last_name="TESTER",
+        passport_number=f"FB{ts_tag}",
+        dob="1994-03-12",
+        passport_expiry="2032-03-12",
+        phone_number=phone,
+        email="fb_test@example.com",
+        vac_id="137",
+        visa_type="26",
+    ))
+    c = get_client_by_id(cid)
+    assert c is not None
+
+    cache = SlotDiscoveryCache()
+    s1 = AvailableSlot(date="04/01/2027", time="09:00", slot_id=f"91{ts_tag}1", vac_id="137", vac_name="Islamabad VAC", visa_type="26", available_capacity=1)
+    s2 = AvailableSlot(date="04/01/2027", time="09:30", slot_id=f"91{ts_tag}2", vac_id="137", vac_name="Islamabad VAC", visa_type="26", available_capacity=1)
+    cache.set("137", "26", [s1, s2], ttl=60)
+    first_reserved = cache.reserve_slot("137", "26")
+    assert first_reserved is not None and first_reserved.slot_id == s1.slot_id
+
+    driver = GVCPortalDriver(base_url="https://mock.gvc.local", strict_isolation=True)
+    driver.captcha_solver = MagicMock(enabled=False)
+    driver.bind_account_session(1, _make_jwt("fb_op@example.com"), {}, None, strict_isolation=True)
+
+    otp_triggers = 0
+
+    async def _trig(phone_number):
+        nonlocal otp_triggers
+        otp_triggers += 1
+        record_incoming_otp(phone=phone_number, code="77889", raw_message="GERRYS GVCW Appointment is: 77889", sender="GERRYS")
+        return {"success": True}
+
+    submitted_calls: List[tuple[str, str]] = []
+
+    async def _submit(applicant, slot_id, target_date, target_time, otp_code="", vac_id=None, visa_type=None, recaptcha_token=None):
+        submitted_calls.append((str(slot_id), str(otp_code)))
+        if str(slot_id) == s1.slot_id:
+            return BookingResult(
+                success=False,
+                client_id=applicant.id,
+                client_name="FALLBACK TESTER",
+                vac_city="Islamabad",
+                visa_type="26",
+                message="GVC rejected booking: Slot already taken / unavailable",
+                raw_payload={"code": "ERROR", "message": "Slot already taken"},
+            )
+        return BookingResult(
+            success=True,
+            client_id=applicant.id,
+            client_name="FALLBACK TESTER",
+            reference_number="ARN-FB-002",
+            vac_city="Islamabad",
+            visa_type="26",
+            booked_date=target_date,
+            booked_time=target_time,
+            message="Confirmed on fallback slot",
+            raw_payload={"code": "SUCCESS", "returnobject": {"referenceno": "ARN-FB-002"}},
+        )
+
+    driver.trigger_booking_otp = AsyncMock(side_effect=_trig)
+    driver.submit_booking = AsyncMock(side_effect=_submit)
+
+    res = await execute_booking(
+        driver=driver,
+        client=c,
+        slot_id=s1.slot_id,
+        target_date=s1.date,
+        target_time=s1.time,
+        actual_vac_id="137",
+        visa_type="26",
+        account_id=None,
+        account_email="fb_op@example.com",
+        persona="Fallback Worker",
+        target_phone=phone,
+        match_tier="EXACT",
+        triggered_by="test-fallback",
+        otp_timeout_override=2.0,
+        reserve_next_slot_fn=lambda excl: cache.reserve_slot("137", "26", exclude_slot_ids=excl),
+        release_slot_fn=cache.release_slot,
+    )
+
+    assert res["success"] is True
+    assert res["reference_number"] == "ARN-FB-002"
+    assert res["final_slot_id"] == s2.slot_id
+    assert res["slot_time"] == "09:30"
+    assert res["slot_attempts"] == 2
+    assert otp_triggers == 1, "Must trigger OTP exactly once across candidate fallback"
+    assert submitted_calls == [(s1.slot_id, "77889"), (s2.slot_id, "77889")]
+    # Both s1 (taken) and s2 (booked) must now be consumed in cache
+    assert cache.reserve_slot("137", "26") is None
+
+
+@pytest.mark.asyncio
+async def test_lazy_vac_sync_on_rejection_single_otp():
+    """
+    Attempt 1 MUST NOT call ensure_account_vac() (0ms happy-path overhead).
+    Only if GVC rejects with a VAC/center mismatch error should execute_booking()
+    lazily call ensure_account_vac(actual_vac_id) and retry reusing the SAME OTP.
+    Also verifies HTML parser preserves all non-VAC fields verbatim.
+    """
+    sample_html = """
+    <form>
+      <input type="hidden" name="id" id="id" value="1007235"/>
+      <input type="text" name="firstname" id="firstname" value="IMRAN"/>
+      <input type="text" name="lastname" id="lastname" value="NAZIR"/>
+      <input type="email" name="email" id="email" value="imran@example.com"/>
+      <select id="country" name="country[id]"><option value="19" selected="selected">Pakistan</option></select>
+      <select id="vac" name="vac[id]"><option value="137" selected="selected">Islamabad</option><option value="138">Lahore</option></select>
+      <select id="language" name="language"><option value="en" selected="selected">English</option></select>
+      <select id="timezone" name="timezone"><option value="Asia/Karachi" selected="selected">Asia/Karachi</option></select>
+      <select id="phonenumberprefix" name="phonenumberprefix[id]"><option value="197" selected="selected">+92</option></select>
+      <input type="text" name="phonenumber" id="phonenumber" value="3001234567"/>
+    </form>
+    """
+    parsed = GVCPortalDriver._parse_user_profile_html(sample_html)
+    assert parsed["id"] == "1007235"
+    assert parsed["firstname"] == "IMRAN"
+    assert parsed["lastname"] == "NAZIR"
+    assert parsed["email"] == "imran@example.com"
+    assert parsed["country"] == {"id": "19"}
+    assert parsed["vac"] == {"id": "137"}
+    assert parsed["phonenumberprefix"] == {"id": "197"}
+    assert parsed["phonenumber"] == "3001234567"
+
+    init_db()
+    ts_tag = str(int(time.time() * 1000))[-6:]
+    phone = f"0322{ts_tag}"
+    cid = add_client(ClientProfile(
+        first_name="VACSYNC",
+        last_name="CLIENT",
+        passport_number=f"VS{ts_tag}",
+        dob="1992-07-19",
+        passport_expiry="2031-07-19",
+        phone_number=phone,
+        email="vs_test@example.com",
+        vac_id="138",
+        visa_type="26",
+    ))
+    c = get_client_by_id(cid)
+    assert c is not None
+
+    driver = GVCPortalDriver(base_url="https://mock.gvc.local", strict_isolation=True)
+    driver.captcha_solver = MagicMock(enabled=False)
+    driver.bind_account_session(1, _make_jwt("vs_op@example.com"), {}, None, strict_isolation=True)
+
+    otp_triggers = 0
+
+    async def _trig(phone_number):
+        nonlocal otp_triggers
+        otp_triggers += 1
+        record_incoming_otp(phone=phone_number, code="61616", raw_message="GERRYS GVCW Appointment is: 61616", sender="GERRYS")
+        return {"success": True}
+
+    vac_synced = {"called": 0, "vac_id": None}
+
+    async def _ensure_vac(vac_id: str):
+        vac_synced["called"] += 1
+        vac_synced["vac_id"] = vac_id
+        return {"success": True, "vac_id": vac_id}
+
+    submit_attempts = 0
+
+    async def _submit(applicant, slot_id, target_date, target_time, otp_code="", vac_id=None, visa_type=None, recaptcha_token=None):
+        nonlocal submit_attempts
+        submit_attempts += 1
+        if submit_attempts == 1:
+            assert vac_synced["called"] == 0, "Attempt 1 must skip ensure_account_vac (0ms happy path)"
+            return BookingResult(
+                success=False,
+                client_id=applicant.id,
+                client_name="VACSYNC CLIENT",
+                vac_city="Lahore",
+                visa_type="26",
+                message="GVC rejected booking: Invalid VAC center mismatch for user profile",
+                raw_payload={"code": "ERROR", "message": "Invalid VAC center mismatch"},
+            )
+        assert vac_synced["called"] == 1
+        assert vac_synced["vac_id"] == "138"
+        assert otp_code == "61616"
+        return BookingResult(
+            success=True,
+            client_id=applicant.id,
+            client_name="VACSYNC CLIENT",
+            reference_number="ARN-VS-138",
+            vac_city="Lahore",
+            visa_type="26",
+            booked_date=target_date,
+            booked_time=target_time,
+            message="Confirmed after lazy VAC sync",
+            raw_payload={"code": "SUCCESS", "returnobject": {"referenceno": "ARN-VS-138"}},
+        )
+
+    driver.trigger_booking_otp = AsyncMock(side_effect=_trig)
+    driver.ensure_account_vac = AsyncMock(side_effect=_ensure_vac)
+    driver.submit_booking = AsyncMock(side_effect=_submit)
+
+    res = await execute_booking(
+        driver=driver,
+        client=c,
+        slot_id=f"92{ts_tag}1",
+        target_date="05/01/2027",
+        target_time="10:00",
+        actual_vac_id="138",
+        visa_type="26",
+        account_id=None,
+        account_email="vs_op@example.com",
+        persona="VAC Sync Worker",
+        target_phone=phone,
+        match_tier="FALLBACK_VAC",
+        triggered_by="test-vac-sync",
+        otp_timeout_override=2.0,
+    )
+
+    assert res["success"] is True
+    assert res["vac_synced"] is True
+    assert res["reference_number"] == "ARN-VS-138"
+    assert otp_triggers == 1
+    assert vac_synced["called"] == 1
+    assert vac_synced["vac_id"] == "138"
+
+
+@pytest.mark.asyncio
+async def test_auto_scout_to_booker_promotion_and_reversion():
+    """
+    Verify a SLOT_CHECKER worker auto-promotes to BOOKER when open slots exist in
+    slot_cache, executes booking via execute_booking(), and reverts to SLOT_CHECKER
+    once open slots are exhausted.
+    """
+    from agents.appointments.fleet_manager import AccountWorkerInstance, slot_cache as global_slot_cache
+
+    worker = AccountWorkerInstance(account_id=9991)
+    worker._running = True
+
+    fake_acc = {
+        "id": 9991,
+        "account_role": "SLOT_CHECKER",
+        "is_worker_active": True,
+        "is_authenticated": True,
+        "bearer_token": _make_jwt("scout_promo@example.com"),
+        "auth_token": _make_jwt("scout_promo@example.com"),
+        "cookies_json": "{}",
+        "assigned_proxy_url": "http://u:p@gr.decodo.com:30001",
+        "target_vac_id": "137",
+        "target_visa_type": "26",
+        "worker_persona_name": "Scout Promo",
+        "otp_phone_number": "03001112222",
+    }
+    fake_client = ClientProfile(
+        id=8881,
+        first_name="PROMO",
+        last_name="APPLICANT",
+        passport_number="PR8881",
+        dob="1995-01-01",
+        passport_expiry="2031-01-01",
+        phone_number="03001112222",
+        email="promo@example.com",
+        vac_id="137",
+        visa_type="26",
+    )
+    open_slot = AvailableSlot(
+        date="06/01/2027",
+        time="09:00",
+        slot_id="9988771",
+        vac_id="137",
+        vac_name="Islamabad VAC",
+        visa_type="26",
+        available_capacity=1,
+    )
+
+    global_slot_cache.resume_center()
+    global_slot_cache.set("137", "26", [open_slot], ttl=60)
+
+    captured_triggered_by: List[str] = []
+
+    async def _fake_exec(**kwargs):
+        captured_triggered_by.append(kwargs.get("triggered_by", ""))
+        rel = kwargs.get("release_slot_fn")
+        if rel:
+            rel(kwargs["slot_id"], True)
+        worker._running = False  # Stop after proving promotion + reversion
+        return {"success": True, "status": "BOOKED", "final_slot_id": kwargs["slot_id"], "slot_released": True}
+
+    try:
+        with patch("agents.appointments.fleet_manager.get_gvc_portal_account_by_id", return_value=fake_acc), \
+             patch("agents.appointments.fleet_manager.get_system_setting", side_effect=lambda k, d=None: "true" if k == "auto_promote_scouts_on_drop" else d), \
+             patch("agents.appointments.fleet_manager.claim_next_client_flexible_vac", return_value=(fake_client, "EXACT")), \
+             patch("agents.appointments.fleet_manager.execute_booking", side_effect=_fake_exec), \
+             patch("agents.appointments.service_guard.service_guard.can_proceed", return_value=(True, "")), \
+             patch("agents.appointments.fleet_manager.asyncio.sleep", new=AsyncMock()):
+            await worker._loop()
+    finally:
+        global_slot_cache.resume_center()
+
+    assert captured_triggered_by == ["auto-fleet-promoted"]
+    assert worker._total_booked == 1
+    assert "Reverted After Drop" in worker._last_status
+
+
+def test_january_2027_calendar_generation(tmp_path):
+    """
+    Verify OperationalCalendarService.precompute_month('01/2027') produces exact
+    consular weekday counts (21 Mon-Fri for Type 26, 9 Thu-Fri for Type 2, 0 Sat/Sun)
+    and writes the atomic JSON mirror.
+    """
+    from datetime import datetime as _dt
+    from agents.appointments.calendar_service import OperationalCalendarService
+
+    db_file = tmp_path / "cal_2027.db"
+    json_file = tmp_path / "operational_calendar.json"
+    init_db(db_file)
+
+    svc = OperationalCalendarService(db_path=db_file, json_path=json_file)
+    res = svc.precompute_month("01/2027")
+
+    assert len(res["26"]) == 21
+    assert res["26"][0] == "01/01/2027"
+    assert res["26"][-1] == "29/01/2027"
+    assert len(res["2"]) == 9
+    assert len(res["5"]) == 21
+    assert len(res["6"]) == 21
+
+    # Zero Saturdays or Sundays
+    for vt, dates in res.items():
+        for d_str in dates:
+            wd = _dt.strptime(d_str, "%d/%m/%Y").weekday()
+            assert wd < 5, f"Weekend date {d_str} leaked into Type {vt}"
+            if vt == "2":
+                assert wd in (3, 4), f"Non Thu-Fri date {d_str} leaked into Type 2"
+
+    assert json_file.exists()
+    mirror = json.loads(json_file.read_text(encoding="utf-8"))
+    assert "01/2027" in mirror
+    assert len(mirror["01/2027"]["26"]) == 21
+
+
+def test_ram_slot_matrix_lifecycle_jan2027(tmp_path):
+    """
+    Verify the unified in-RAM Date x Slot State Matrix for 01/2027:
+      1. Preloads 21 Mon-Fri dates (Type 26) + 9 Thu-Fri dates (Type 2) across VACs 137 & 138 as UNRELEASED.
+      2. Hydrates live periodslotids across multiple dates non-destructively.
+      3. Syncs slot state transitions: AVAILABLE -> RESERVED -> BOOKED -> date EXHAUSTED.
+      4. Skips BOOKED_OUT and EXHAUSTED dates in get_scannable_dates().
+    """
+    from agents.appointments.calendar_service import OperationalCalendarService
+
+    db_file = tmp_path / "matrix_2027.db"
+    json_file = tmp_path / "matrix_cal.json"
+    init_db(db_file)
+    cal_svc = OperationalCalendarService(db_path=db_file, json_path=json_file)
+
+    cache = SlotDiscoveryCache()
+    preload = cache.preload_month_matrix("01/2027", vac_ids=["137", "138"], visa_types=["26", "2"], calendar_service=cal_svc)
+    assert preload["month_key"] == "01/2027"
+    assert preload["loaded_dates"] == (21 + 9) * 2  # 60 total cells across 2 VACs x 2 types
+
+    snap0 = cache.get_matrix_snapshot(vac_id="137", visa_type="26", month_key="01/2027")
+    assert snap0["summary"]["total_dates"] == 21
+    assert snap0["summary"]["unreleased_dates"] == 21
+
+    # Hydrate 04/01/2027 (OPEN) and 05/01/2027 (OPEN) non-destructively, plus 06/01/2027 (BOOKED_OUT)
+    s1 = AvailableSlot(date="04/01/2027", time="09:30", slot_id="2600001", vac_id="137", vac_name="Islamabad VAC", visa_type="26", available_capacity=1)
+    s2 = AvailableSlot(date="05/01/2027", time="10:00", slot_id="2600012", vac_id="137", vac_name="Islamabad VAC", visa_type="26", available_capacity=1)
+    cache.hydrate_date("137", "26", "04/01/2027", "OPEN", slots=[s1], total_slots=1)
+    cache.hydrate_date("137", "26", "05/01/2027", "OPEN", slots=[s2], total_slots=1)
+    cache.hydrate_date("137", "26", "06/01/2027", "BOOKED_OUT", slots=[], booked_times=["09:00", "09:30"], total_slots=2)
+
+    snap1 = cache.get_matrix_snapshot(vac_id="137", visa_type="26", month_key="01/2027")
+    assert snap1["summary"]["open_dates"] == 2
+    assert snap1["summary"]["booked_out_dates"] == 1
+    assert snap1["summary"]["available_slots"] == 2
+
+    # Reserve s1 -> RESERVED
+    r1 = cache.reserve_slot("137", "26")
+    assert r1 is not None and r1.slot_id == "2600001"
+    snap2 = cache.get_matrix_snapshot(vac_id="137", visa_type="26", month_key="01/2027")
+    assert snap2["summary"]["reserved_slots"] == 1
+    assert snap2["summary"]["available_slots"] == 1
+
+    # Reserve s2 simultaneously (cross-date non-destructive accumulation)
+    r2 = cache.reserve_slot("137", "26")
+    assert r2 is not None and r2.slot_id == "2600012"
+
+    # Consume s1 -> BOOKED and 04/01/2027 -> EXHAUSTED
+    cache.release_slot("2600001", consumed=True)
+    snap3 = cache.get_matrix_snapshot(vac_id="137", visa_type="26", month_key="01/2027")
+    assert snap3["summary"]["booked_slots"] == 1
+    assert snap3["summary"]["exhausted_dates"] == 1
+
+    # Scouts automatically skip BOOKED_OUT (06/01/2027) and EXHAUSTED (04/01/2027)
+    scannable = cache.get_scannable_dates("137", "26", ["04/01/2027", "05/01/2027", "06/01/2027", "07/01/2027"])
+    assert "04/01/2027" not in scannable
+    assert "06/01/2027" not in scannable
+    assert "05/01/2027" in scannable
+    assert "07/01/2027" in scannable
+
+
