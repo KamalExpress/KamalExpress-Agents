@@ -203,6 +203,28 @@ class OperationalCalendarService:
         entries = self._ensure_month_computed(year, month, visa_type)
         return [e["date"] for e in entries]
 
+    def precompute_month(
+        self,
+        month_str: str,
+        visa_types: Optional[List[str]] = None,
+    ) -> Dict[str, List[str]]:
+        """
+        Precompute and persist valid operational dates for all enabled visa types
+        in a target month (MM/YYYY or YYYY-MM), updating SQLite and the atomic JSON mirror.
+        """
+        targets = (
+            [str(v).strip() for v in visa_types if str(v).strip()]
+            if visa_types
+            else [vt for vt, rule in GVC_VISA_DAY_RULES.items() if rule.get("enabled", True)]
+        )
+        result: Dict[str, List[str]] = {}
+        for vt in targets:
+            if not self.is_visa_type_enabled(vt):
+                result[vt] = []
+                continue
+            result[vt] = self.get_valid_dates_for_month(month_str, visa_type=vt)
+        return result
+
     def is_valid_date(self, date_str: str, visa_type: str = "26") -> bool:
         """O(1) check whether a specific DD/MM/YYYY appointment date is valid for visa_type."""
         try:

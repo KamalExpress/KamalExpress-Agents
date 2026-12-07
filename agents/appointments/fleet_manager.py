@@ -109,6 +109,10 @@ class SlotDiscoveryCache:
         self._halted_centers: Set[str] = set()
         self._reservations: Dict[str, int] = {}
         self._waiters: List[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        # Unified In-RAM Date x Slot State Matrix:
+        #   bucket ("vac_id:visa_type") -> date_str ("DD/MM/YYYY") -> {state, slots, ...}
+        self._matrix: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._slot_index: Dict[str, tuple[str, str]] = {}  # slot_id -> (bucket, date_str)
 
     @classmethod
     def get_instance(cls) -> SlotDiscoveryCache:
@@ -178,23 +182,36 @@ class SlotDiscoveryCache:
         with self._lock:
             return self._get_any_open_locked()
 
-    def reserve_slot(self, vac_id: str, visa_type: str) -> Optional[AvailableSlot]:
+    def reserve_slot(
+        self,
+        vac_id: str,
+        visa_type: str,
+        exclude_slot_ids: Optional[Set[str]] = None,
+    ) -> Optional[AvailableSlot]:
         """Atomically reserve one unreserved open slot in the given bucket (prevents N-worker collisions)."""
         key = f"{vac_id}:{visa_type}"
+        excluded = exclude_slot_ids or set()
         with self._lock:
             entry = self._cache.get(key)
             if not entry or (time.time() - entry["timestamp"] > entry["ttl"]):
                 return None
             for slot in entry.get("slots") or []:
+                sid = str(getattr(slot, "slot_id", ""))
+                if sid in excluded:
+                    continue
                 if self._effective_capacity(slot) > 0:
-                    sid = str(getattr(slot, "slot_id", ""))
                     self._reservations[sid] = self._reservations.get(sid, 0) + 1
+                    self._sync_matrix_slot_state_locked(sid)
                     return slot
             return None
 
-    def reserve_any_open_slot(self) -> Optional[tuple[str, str, AvailableSlot, int]]:
+    def reserve_any_open_slot(
+        self,
+        exclude_slot_ids: Optional[Set[str]] = None,
+    ) -> Optional[tuple[str, str, AvailableSlot, int]]:
         """Atomically reserve an unreserved open slot from any active bucket for cross-bucket BOOKER wakeup."""
         now_ts = time.time()
+        excluded = exclude_slot_ids or set()
         with self._lock:
             for key, entry in self._cache.items():
                 if now_ts - entry["timestamp"] > entry["ttl"]:
@@ -202,9 +219,12 @@ class SlotDiscoveryCache:
                 slots = entry.get("slots") or []
                 open_count = sum(1 for s in slots if getattr(s, "available_capacity", 0) > 0)
                 for slot in slots:
+                    sid = str(getattr(slot, "slot_id", ""))
+                    if sid in excluded:
+                        continue
                     if self._effective_capacity(slot) > 0:
-                        sid = str(getattr(slot, "slot_id", ""))
                         self._reservations[sid] = self._reservations.get(sid, 0) + 1
+                        self._sync_matrix_slot_state_locked(sid)
                         parts = key.split(":", 1)
                         if len(parts) == 2:
                             return parts[0], parts[1], slot, open_count
@@ -226,9 +246,275 @@ class SlotDiscoveryCache:
                     for slot in entry.get("slots") or []:
                         if str(getattr(slot, "slot_id", "")) == sid and getattr(slot, "available_capacity", 0) > 0:
                             slot.available_capacity -= 1
+                self._sync_matrix_slot_state_locked(sid, consumed=True)
             else:
+                self._sync_matrix_slot_state_locked(sid, consumed=False)
                 # Released unconsumed slot is available again — wake any waiting booker immediately
                 self._notify_waiters_locked()
+
+    def _sync_matrix_slot_state_locked(self, slot_id: str, consumed: bool = False) -> None:
+        """Keep the in-RAM date x slot matrix synchronized with reservation/booking transitions."""
+        loc = self._slot_index.get(str(slot_id))
+        if not loc:
+            return
+        bucket, date_str = loc
+        date_rec = (self._matrix.get(bucket) or {}).get(date_str)
+        if not date_rec:
+            return
+        slot_rec = (date_rec.get("slots") or {}).get(str(slot_id))
+        if not slot_rec:
+            return
+
+        if consumed:
+            slot_rec["booked"] = int(slot_rec.get("booked", 0)) + 1
+            if int(slot_rec.get("capacity", 0)) > 0:
+                slot_rec["capacity"] = int(slot_rec["capacity"]) - 1
+        res_cnt = self._reservations.get(str(slot_id), 0)
+        slot_rec["reserved"] = res_cnt
+        eff = max(0, int(slot_rec.get("capacity", 0)) - res_cnt)
+        if int(slot_rec.get("capacity", 0)) <= 0:
+            slot_rec["state"] = "BOOKED" if int(slot_rec.get("booked", 0)) > 0 else "UNAVAILABLE"
+        elif eff <= 0:
+            slot_rec["state"] = "RESERVED"
+        else:
+            slot_rec["state"] = "AVAILABLE"
+
+        # Recompute date-level summary
+        all_slots = list((date_rec.get("slots") or {}).values())
+        open_rem = sum(1 for s in all_slots if int(s.get("capacity", 0)) > 0)
+        date_rec["open_slots"] = open_rem
+        date_rec["updated_at"] = time.time()
+        if all_slots and open_rem == 0 and date_rec.get("state") == "OPEN":
+            date_rec["state"] = "EXHAUSTED"
+
+    def preload_month_matrix(
+        self,
+        month_str: str,
+        vac_ids: Optional[List[str]] = None,
+        visa_types: Optional[List[str]] = None,
+        calendar_service: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        Pre-load all valid consular operational dates for `month_str` (e.g. '01/2027')
+        into RAM as UNRELEASED placeholders across target VACs & visa types.
+        Existing hydrated dates are preserved without overwriting live slot IDs.
+        """
+        if calendar_service is None:
+            from .calendar_service import operational_calendar as calendar_service
+        target_vacs = [str(v) for v in (vac_ids or ["137", "138"])]
+        target_types = [str(vt) for vt in (visa_types or ["26", "2"])]
+        dates_by_type = calendar_service.precompute_month(month_str, visa_types=target_types)
+
+        # Normalize month_key to MM/YYYY
+        clean_m = (month_str or "").strip()
+        if "-" in clean_m:
+            y_p, m_p = clean_m.split("-", 1)
+            month_key = f"{int(m_p):02d}/{int(y_p):04d}"
+        elif "/" in clean_m:
+            m_p, y_p = clean_m.split("/", 1)
+            month_key = f"{int(m_p):02d}/{int(y_p):04d}"
+        else:
+            month_key = clean_m
+
+        loaded_dates = 0
+        with self._lock:
+            for vac_id in target_vacs:
+                for vt in target_types:
+                    bucket = f"{vac_id}:{vt}"
+                    b_map = self._matrix.setdefault(bucket, {})
+                    for d_str in dates_by_type.get(vt, []):
+                        if d_str not in b_map:
+                            b_map[d_str] = {
+                                "date": d_str,
+                                "month_key": month_key,
+                                "state": "UNRELEASED",
+                                "slots": {},
+                                "booked_times": [],
+                                "open_times": [],
+                                "total_slots": 0,
+                                "open_slots": 0,
+                                "updated_at": 0.0,
+                            }
+                            loaded_dates += 1
+        return {
+            "month_key": month_key,
+            "vac_ids": target_vacs,
+            "visa_types": target_types,
+            "loaded_dates": loaded_dates,
+            "dates_per_type": {vt: len(dates_by_type.get(vt, [])) for vt in target_types},
+        }
+
+    def hydrate_date(
+        self,
+        vac_id: str,
+        visa_type: str,
+        date_str: str,
+        state: str,
+        slots: Optional[List[AvailableSlot]] = None,
+        booked_times: Optional[List[str]] = None,
+        open_times: Optional[List[str]] = None,
+        total_slots: int = 0,
+        cache_ttl: int = 90,
+    ) -> None:
+        """
+        Hydrate a probed date in the RAM matrix with live server-issued periodslotids
+        and capacity from PUT /api/v1/periodslot/slots. Automatically merges open slots
+        into the bucket cache so bookers can fall back across all open dates in RAM.
+        """
+        bucket = f"{vac_id}:{visa_type}"
+        parts = (date_str or "").split("/")
+        month_key = f"{parts[1]}/{parts[2]}" if len(parts) == 3 else ""
+        now_ts = time.time()
+        open_list = [s for s in (slots or []) if getattr(s, "available_capacity", 0) > 0]
+        eff_state = "OPEN" if open_list else (state or "UNRELEASED").upper()
+
+        with self._lock:
+            b_map = self._matrix.setdefault(bucket, {})
+            existing = b_map.get(date_str) or {}
+            prev_slots = existing.get("slots") or {}
+            slot_map: Dict[str, Dict[str, Any]] = {}
+            for s in open_list:
+                sid = str(getattr(s, "slot_id", ""))
+                if not sid:
+                    continue
+                res_cnt = self._reservations.get(sid, 0)
+                cap = int(getattr(s, "available_capacity", 0) or 0)
+                prev_booked = int((prev_slots.get(sid) or {}).get("booked", 0))
+                slot_state = "RESERVED" if max(0, cap - res_cnt) == 0 else "AVAILABLE"
+                slot_map[sid] = {
+                    "slot_id": sid,
+                    "time": str(getattr(s, "time", "") or ""),
+                    "capacity": cap,
+                    "reserved": res_cnt,
+                    "booked": prev_booked,
+                    "state": slot_state,
+                }
+                self._slot_index[sid] = (bucket, date_str)
+
+            b_map[date_str] = {
+                "date": date_str,
+                "month_key": existing.get("month_key") or month_key,
+                "state": eff_state,
+                "slots": slot_map,
+                "booked_times": list(booked_times or [])[:16],
+                "open_times": list(open_times or [s["time"] for s in slot_map.values()])[:16],
+                "total_slots": int(total_slots or len(slot_map)),
+                "open_slots": len(slot_map),
+                "updated_at": now_ts,
+            }
+
+            # Merge newly discovered open slots across dates into bucket cache (non-destructive)
+            if open_list:
+                cur_entry = self._cache.get(bucket)
+                merged_by_id: Dict[str, AvailableSlot] = {}
+                if cur_entry and (now_ts - cur_entry["timestamp"] <= cur_entry["ttl"]):
+                    for prev_s in cur_entry.get("slots") or []:
+                        if getattr(prev_s, "available_capacity", 0) > 0:
+                            merged_by_id[str(prev_s.slot_id)] = prev_s
+                for s in open_list:
+                    merged_by_id[str(s.slot_id)] = s
+                self._cache[bucket] = {
+                    "slots": list(merged_by_id.values()),
+                    "timestamp": now_ts,
+                    "ttl": max(int(cache_ttl), 90),
+                }
+                self._halted_centers.add(bucket)
+                self._notify_waiters_locked()
+
+    def get_scannable_dates(
+        self,
+        vac_id: str,
+        visa_type: str,
+        candidate_dates: List[str],
+        skip_booked_out_ttl: float = 120.0,
+    ) -> List[str]:
+        """
+        Filter candidate scan dates using the RAM matrix so scouts skip dates recently
+        confirmed BOOKED_OUT or EXHAUSTED and focus probes on UNRELEASED/OPEN dates.
+        """
+        bucket = f"{vac_id}:{visa_type}"
+        now_ts = time.time()
+        with self._lock:
+            b_map = self._matrix.get(bucket) or {}
+            filtered: List[str] = []
+            for d_str in candidate_dates:
+                rec = b_map.get(d_str)
+                if not rec:
+                    filtered.append(d_str)
+                    continue
+                st = rec.get("state", "UNRELEASED")
+                age = now_ts - float(rec.get("updated_at") or 0.0)
+                if st in ("BOOKED_OUT", "EXHAUSTED") and age < skip_booked_out_ttl:
+                    continue
+                filtered.append(d_str)
+            return filtered if filtered else list(candidate_dates)
+
+    def get_matrix_snapshot(
+        self,
+        vac_id: Optional[str] = None,
+        visa_type: Optional[str] = None,
+        month_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return an O(1) RAM snapshot of the date x slot state matrix with summary counters."""
+        with self._lock:
+            buckets_out: Dict[str, Any] = {}
+            summary = {
+                "total_dates": 0,
+                "unreleased_dates": 0,
+                "open_dates": 0,
+                "booked_out_dates": 0,
+                "exhausted_dates": 0,
+                "available_slots": 0,
+                "reserved_slots": 0,
+                "booked_slots": 0,
+            }
+            for bucket, date_map in sorted(self._matrix.items()):
+                parts = bucket.split(":", 1)
+                b_vac, b_visa = (parts[0], parts[1]) if len(parts) == 2 else (bucket, "")
+                if vac_id and str(b_vac) != str(vac_id):
+                    continue
+                if visa_type and str(b_visa) != str(visa_type):
+                    continue
+                dates_list = []
+                for d_str, rec in date_map.items():
+                    if month_key and rec.get("month_key") != month_key:
+                        continue
+                    st = rec.get("state", "UNRELEASED")
+                    summary["total_dates"] += 1
+                    if st == "OPEN":
+                        summary["open_dates"] += 1
+                    elif st == "BOOKED_OUT":
+                        summary["booked_out_dates"] += 1
+                    elif st == "EXHAUSTED":
+                        summary["exhausted_dates"] += 1
+                    else:
+                        summary["unreleased_dates"] += 1
+                    slots_copy = []
+                    for srec in (rec.get("slots") or {}).values():
+                        sc = dict(srec)
+                        slots_copy.append(sc)
+                        if sc.get("state") == "AVAILABLE":
+                            summary["available_slots"] += max(0, int(sc.get("capacity", 0)) - int(sc.get("reserved", 0)))
+                        elif sc.get("state") == "RESERVED":
+                            summary["reserved_slots"] += int(sc.get("reserved", 0))
+                        summary["booked_slots"] += int(sc.get("booked", 0))
+                    dates_list.append({
+                        "date": d_str,
+                        "month_key": rec.get("month_key", ""),
+                        "state": st,
+                        "open_slots": rec.get("open_slots", 0),
+                        "total_slots": rec.get("total_slots", 0),
+                        "open_times": list(rec.get("open_times") or []),
+                        "booked_times": list(rec.get("booked_times") or []),
+                        "slots": slots_copy,
+                    })
+                if dates_list:
+                    buckets_out[bucket] = {
+                        "vac_id": b_vac,
+                        "visa_type": b_visa,
+                        "dates": dates_list,
+                    }
+            return {"summary": summary, "buckets": buckets_out}
 
     def set(self, vac_id: str, visa_type: str, slots: List[AvailableSlot], ttl: int = 45) -> None:
         key = f"{vac_id}:{visa_type}"
@@ -257,6 +543,8 @@ class SlotDiscoveryCache:
                 self._halted_centers.clear()
                 self._cache.clear()
                 self._reservations.clear()
+                self._matrix.clear()
+                self._slot_index.clear()
 
 
 slot_cache = SlotDiscoveryCache.get_instance()
@@ -347,15 +635,28 @@ class AccountWorkerInstance:
         logger.info(f"[fleet_worker #{self.account_id}] Stopped worker loop.")
 
     def pre_stage(self) -> bool:
-        """Pre-stage worker into hot standby readiness."""
+        """Pre-stage worker (BOOKER, SLOT_CHECKER, or HYBRID) into warm session-bound readiness."""
         acc = get_gvc_portal_account_by_id(self.account_id)
         if not acc or not acc.get("is_authenticated"):
             self._is_pre_staged = False
             return False
+        cookies_dict = {}
+        try:
+            cookies_dict = json.loads(acc.get("cookies_json") or "{}")
+        except Exception:
+            cookies_dict = {}
+        self._driver.bind_account_session(
+            account_id=self.account_id,
+            bearer_token=acc.get("bearer_token") or acc.get("auth_token"),
+            cookies=cookies_dict,
+            proxy_url=acc.get("assigned_proxy_url") or self._driver._session_proxy,
+            strict_isolation=True,
+        )
         self._is_pre_staged = True
-        self._last_status = "PRE_STAGED (Hot Standby)"
+        role = (acc.get("account_role") or "HYBRID").upper()
+        self._last_status = f"PRE_STAGED ({role} Hot Standby)"
         fleet_manager.log_event(
-            f"Operator '{acc.get('worker_persona_name', 'Operator')}' pre-staged in Hot Standby readiness.",
+            f"Operator '{acc.get('worker_persona_name', 'Operator')}' ({role}) pre-staged in Hot Standby readiness on sticky session.",
             level="INFO",
             category="FLEET",
             account_id=self.account_id,
@@ -506,6 +807,11 @@ class AccountWorkerInstance:
                 slots = []
                 reserved_slot: Optional[AvailableSlot] = None
                 open_slots_count = 0
+                auto_promote_scouts = (
+                    str(get_system_setting("auto_promote_scouts_on_drop", "true") or "true").strip().lower()
+                    in ("true", "1", "yes", "on")
+                )
+                promoted_from_scout = False
 
                 if role == "BOOKER":
                     # BOOKER workers wake up in <10ms via asyncio.Event on ANY open bucket
@@ -518,6 +824,14 @@ class AccountWorkerInstance:
                         self._last_status = "HOT_STANDBY (Pre-Staged Booker)"
                         await slot_cache.wait_for_open(timeout=5.0)
                         continue
+                elif role == "SLOT_CHECKER" and auto_promote_scouts and slot_cache.get_any_open() is not None:
+                    # Drop already detected by a sibling scout: immediately promote this scout to BOOKER
+                    res_tuple = slot_cache.reserve_any_open_slot()
+                    if res_tuple:
+                        vac_id, visa_type, reserved_slot, open_slots_count = res_tuple
+                        vac_meta = GVC_VACS.get(str(vac_id), GVC_VACS.get("138", {"name": f"VAC {vac_id}"}))
+                        slots = [reserved_slot]
+                        promoted_from_scout = True
                 elif cached_slots and any(s.available_capacity > 0 for s in cached_slots):
                     slots = cached_slots
                     open_slots_count = sum(1 for s in cached_slots if getattr(s, "available_capacity", 0) > 0)
@@ -627,6 +941,15 @@ class AccountWorkerInstance:
                     except Exception as pd_err:
                         logger.debug(f"[fleet_worker #{self.account_id}] Priority target_dates lookup note: {pd_err}")
 
+                    # Skip dates recently confirmed BOOKED_OUT / EXHAUSTED in the unified RAM matrix
+                    skip_ttl = 120.0 if pacing["mode"] == "drop_window" else 300.0
+                    scan_dates = slot_cache.get_scannable_dates(
+                        vac_id=vac_id,
+                        visa_type=visa_type,
+                        candidate_dates=scan_dates,
+                        skip_booked_out_ttl=skip_ttl,
+                    )
+
                     self._last_status = f"POLLING_SLOTS ({scan_month or scan_dates[0]})"
                     self._total_scans += 1
                     self._last_checked = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -661,6 +984,17 @@ class AccountWorkerInstance:
                             }
                             self._last_date_states[probe_date] = state_rec
                             fleet_manager.record_date_state(vac_id, visa_type, probe_date, state_rec)
+                            slot_cache.hydrate_date(
+                                vac_id=vac_id,
+                                visa_type=visa_type,
+                                date_str=probe_date,
+                                state=d_state,
+                                slots=probe_slots,
+                                booked_times=state_rec["booked_times"],
+                                open_times=state_rec["open_times"],
+                                total_slots=state_rec["total_slots"],
+                                cache_ttl=90,
+                            )
                         if probe_slots and any(s.available_capacity > 0 for s in probe_slots):
                             slots.extend(probe_slots)
                             self._last_checked_times = [
@@ -764,14 +1098,29 @@ class AccountWorkerInstance:
                             worker_name=persona,
                         )
 
-                    # Pure SLOT_CHECKER notifies BOOKER fleet (already woken in <10ms by slot_cache.set)
-                    if role == "SLOT_CHECKER":
+                    # Auto Scout -> Booker Promotion on Drop:
+                    # When open slots are live, promote SLOT_CHECKER workers into the booking strike
+                    # for maximum parallel throughput, then revert to SLOT_CHECKER once exhausted.
+                    if role == "SLOT_CHECKER" and not auto_promote_scouts:
                         self._last_status = "SLOTS_DISCOVERED (Notified Booker Fleet)"
                         await asyncio.sleep(3)
                         continue
 
-                    # Execute centralized booking pipeline (BOOKER or HYBRID) using atomic slot reservation
-                    self._last_status = f"BOOKING_IN_PROGRESS ({open_slots_count or len(slots)} open)"
+                    if role == "SLOT_CHECKER":
+                        promoted_from_scout = True
+                        self._last_status = f"PROMOTED_BOOKER ({open_slots_count or len(slots)} open)"
+                        fleet_manager.log_event(
+                            f"[ROLE PROMOTION] Scout '{persona}' auto-promoted to BOOKER for active drop at {vac_meta.get('name', 'VAC')} (Type {visa_type}).",
+                            level="SUCCESS",
+                            category="FLEET",
+                            account_id=self.account_id,
+                            worker_name=persona,
+                            details={"vac_id": vac_id, "visa_type": visa_type, "open_slots": open_slots_count or len(slots)},
+                        )
+                    else:
+                        self._last_status = f"BOOKING_IN_PROGRESS ({open_slots_count or len(slots)} open)"
+
+                    # Execute centralized booking pipeline (BOOKER, HYBRID, or PROMOTED_BOOKER) using atomic slot reservation
                     claimed_any = False
 
                     while self._running:
@@ -797,6 +1146,26 @@ class AccountWorkerInstance:
 
                         claimed_any = True
                         target_phone = client.phone_number or acc.get("otp_phone_number")
+
+                        def _reserve_next_candidate(
+                            excluded: Set[str],
+                            _vac_id: str = actual_vac_id,
+                            _visa_type: str = visa_type,
+                        ) -> Optional[AvailableSlot]:
+                            nxt = slot_cache.reserve_slot(
+                                vac_id=_vac_id,
+                                visa_type=_visa_type,
+                                exclude_slot_ids=excluded,
+                            )
+                            if nxt is not None:
+                                return nxt
+                            any_res = slot_cache.reserve_any_open_slot(exclude_slot_ids=excluded)
+                            if any_res and str(any_res[1]) == str(_visa_type):
+                                return any_res[2]
+                            if any_res:
+                                slot_cache.release_slot(any_res[2].slot_id, consumed=False)
+                            return None
+
                         exec_res = await execute_booking(
                             driver=self._driver,
                             client=client,
@@ -810,17 +1179,30 @@ class AccountWorkerInstance:
                             persona=persona,
                             target_phone=target_phone,
                             match_tier=match_tier,
-                            triggered_by="auto-fleet",
+                            triggered_by="auto-fleet-promoted" if promoted_from_scout else "auto-fleet",
                             log_event_fn=fleet_manager.log_event,
                             open_slots_count=open_slots_count or len(slots),
                             slot_capacity=slot.available_capacity,
                             record_steps=True,
+                            reserve_next_slot_fn=_reserve_next_candidate,
+                            release_slot_fn=slot_cache.release_slot,
                         )
                         if exec_res.get("success"):
                             self._total_booked += 1
-                            slot_cache.release_slot(slot.slot_id, consumed=True)
-                        else:
-                            slot_cache.release_slot(slot.slot_id, consumed=False)
+                            if not exec_res.get("slot_released"):
+                                slot_cache.release_slot(exec_res.get("final_slot_id") or slot.slot_id, consumed=True)
+                        elif not exec_res.get("slot_released"):
+                            slot_cache.release_slot(exec_res.get("final_slot_id") or slot.slot_id, consumed=False)
+
+                    if promoted_from_scout:
+                        self._last_status = "SLOT_CHECKER (Reverted After Drop)"
+                        fleet_manager.log_event(
+                            f"[ROLE REVERSION] Operator '{persona}' reverted from PROMOTED_BOOKER back to SLOT_CHECKER.",
+                            level="INFO",
+                            category="FLEET",
+                            account_id=self.account_id,
+                            worker_name=persona,
+                        )
 
                     if not claimed_any:
                         self._last_status = f"SLOTS_OPEN (Awaiting Matching Queued Applicants for {vac_meta.get('name', 'VAC')})"
@@ -919,9 +1301,34 @@ class GVCFleetManager:
         slot_cache.resume_center(vac_id=vac_id, visa_type=visa_type)
         self.log_event("Rescheduled slot availability checks across centers.", level="INFO", category="SLOT_DISCOVERY")
 
+    def preload_slot_matrix(
+        self,
+        month_str: str,
+        vac_ids: Optional[List[str]] = None,
+        visa_types: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Pre-load valid operational dates for a month into the unified RAM date x slot matrix."""
+        info = slot_cache.preload_month_matrix(month_str=month_str, vac_ids=vac_ids, visa_types=visa_types)
+        self.log_event(
+            f"Pre-loaded RAM slot matrix for {info['month_key']} ({info['loaded_dates']} new date cell(s) across VACs {info['vac_ids']}).",
+            level="INFO",
+            category="FLEET",
+            details=info,
+        )
+        return info
+
     def start(self) -> None:
-        """Start fleet manager and activate workers for all enabled accounts."""
+        """Start fleet manager, pre-load current + next month RAM slot matrix, and activate workers."""
         self._running = True
+        try:
+            now_dt = datetime.now()
+            cur_m = f"{now_dt.month:02d}/{now_dt.year:04d}"
+            next_y, next_m = (now_dt.year + 1, 1) if now_dt.month == 12 else (now_dt.year, now_dt.month + 1)
+            nxt_m = f"{next_m:02d}/{next_y:04d}"
+            slot_cache.preload_month_matrix(cur_m, vac_ids=["137", "138"], visa_types=["26", "2"])
+            slot_cache.preload_month_matrix(nxt_m, vac_ids=["137", "138"], visa_types=["26", "2"])
+        except Exception as mx_err:
+            logger.warning(f"[fleet_manager] RAM slot matrix preload warning: {mx_err}")
         accounts = get_gvc_portal_accounts(is_admin=True)
         for acc in accounts:
             acc_id = acc["id"]

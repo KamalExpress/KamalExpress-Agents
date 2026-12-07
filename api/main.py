@@ -1508,6 +1508,7 @@ class OperationalModeRequest(BaseModel):
     blitz_target_time: Optional[str] = None
     scan_mode: Optional[str] = None
     scan_date_strategy: Optional[str] = None
+    auto_promote_scouts_on_drop: Optional[bool] = None
 
 
 @app.get("/api/settings/operational-mode")
@@ -1521,6 +1522,8 @@ async def get_operational_mode_endpoint(user: dict = Depends(get_current_user)):
         get_system_setting("scan_date_strategy", "priority_plus_periodic_sweep")
         or "priority_plus_periodic_sweep"
     ).strip().lower()
+    auto_promote_raw = get_system_setting("auto_promote_scouts_on_drop", "true")
+    auto_promote = str(auto_promote_raw).lower() in ["true", "1", "yes", "on"]
 
     return {
         "require_slot_availability_check": is_safe,
@@ -1528,6 +1531,7 @@ async def get_operational_mode_endpoint(user: dict = Depends(get_current_user)):
         "mode_label": "Safe Mode (Verified Slots Only)" if is_safe else "Blitz Drop Mode (Blind Strikes Enabled)",
         "scan_mode": scan_mode,
         "scan_date_strategy": scan_strategy,
+        "auto_promote_scouts_on_drop": auto_promote,
         "blitz_target_vac_id": get_system_setting("blitz_target_vac_id", ""),
         "blitz_target_visa_type": get_system_setting("blitz_target_visa_type", ""),
         "blitz_target_date": get_system_setting("blitz_target_date", ""),
@@ -1576,6 +1580,16 @@ async def set_operational_mode_endpoint(req: OperationalModeRequest, user: dict 
             details={"scan_date_strategy": st, "triggered_by": username},
         )
 
+    if req.auto_promote_scouts_on_drop is not None:
+        ap_val = "true" if req.auto_promote_scouts_on_drop else "false"
+        set_system_setting("auto_promote_scouts_on_drop", ap_val)
+        log_system_event(
+            level="INFO",
+            category="FLEET",
+            message=f"Staff '{username}' set auto_promote_scouts_on_drop to '{ap_val}'.",
+            details={"auto_promote_scouts_on_drop": ap_val, "triggered_by": username},
+        )
+
     if req.blitz_target_vac_id is not None:
         set_system_setting("blitz_target_vac_id", str(req.blitz_target_vac_id))
     if req.blitz_target_visa_type is not None:
@@ -1590,6 +1604,86 @@ async def set_operational_mode_endpoint(req: OperationalModeRequest, user: dict 
         "message": "Operational mode settings updated.",
         "settings": await get_operational_mode_endpoint(user=user),
     }
+
+
+class CalendarGenerateRequest(BaseModel):
+    month: str = Field(..., description="Target month in MM/YYYY or YYYY-MM format (e.g., 01/2027)")
+    visa_types: Optional[List[str]] = None
+
+
+@app.get("/api/calendar/{year}/{month}")
+async def get_operational_calendar_month(year: int, month: int, user: dict = Depends(get_current_user)):
+    """Retrieve precomputed valid consular appointment dates for a given year and month."""
+    if not (2024 <= year <= 2035 and 1 <= month <= 12):
+        raise HTTPException(status_code=400, detail="Invalid year or month")
+    from agents.appointments.calendar_service import operational_calendar
+    month_key = f"{month:02d}/{year:04d}"
+    dates_by_type = operational_calendar.precompute_month(month_key)
+    return {
+        "success": True,
+        "month_key": month_key,
+        "dates_by_visa_type": dates_by_type,
+        "counts": {k: len(v) for k, v in dates_by_type.items()},
+    }
+
+
+@app.post("/api/calendar/generate")
+async def generate_operational_calendar_month(req: CalendarGenerateRequest, user: dict = Depends(require_admin)):
+    """Admin endpoint to precompute and persist valid operational dates for a future month (e.g., 01/2027)."""
+    from agents.appointments.calendar_service import operational_calendar
+    clean = (req.month or "").strip()
+    if not clean or ("/" not in clean and "-" not in clean):
+        raise HTTPException(status_code=400, detail="month must be MM/YYYY or YYYY-MM (e.g., 01/2027)")
+    dates_by_type = operational_calendar.precompute_month(clean, visa_types=req.visa_types)
+    log_system_event(
+        level="INFO",
+        category="FLEET",
+        message=f"Admin '{user.get('username', 'admin')}' generated operational calendar for {clean}.",
+        details={"month": clean, "counts": {k: len(v) for k, v in dates_by_type.items()}},
+    )
+    return {
+        "success": True,
+        "month": clean,
+        "dates_by_visa_type": dates_by_type,
+        "counts": {k: len(v) for k, v in dates_by_type.items()},
+    }
+
+
+class SlotMatrixPreloadRequest(BaseModel):
+    month: str = Field(..., description="Target month in MM/YYYY or YYYY-MM format (e.g., 01/2027)")
+    vac_ids: Optional[List[str]] = None
+    visa_types: Optional[List[str]] = None
+
+
+@app.get("/api/fleet/slot-matrix")
+async def get_fleet_slot_matrix_endpoint(
+    vac_id: Optional[str] = None,
+    visa_type: Optional[str] = None,
+    month_key: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    """Return O(1) live in-RAM date x slot state matrix (UNRELEASED / OPEN / BOOKED_OUT / EXHAUSTED)."""
+    from agents.appointments.fleet_manager import slot_cache
+    snapshot = slot_cache.get_matrix_snapshot(vac_id=vac_id, visa_type=visa_type, month_key=month_key)
+    return {"success": True, **snapshot}
+
+
+@app.post("/api/fleet/slot-matrix/preload")
+async def preload_fleet_slot_matrix_endpoint(
+    req: SlotMatrixPreloadRequest,
+    user: dict = Depends(require_admin),
+):
+    """Admin endpoint to pre-load a month's valid consular dates into the live RAM date x slot matrix."""
+    from agents.appointments.fleet_manager import fleet_manager
+    clean = (req.month or "").strip()
+    if not clean or ("/" not in clean and "-" not in clean):
+        raise HTTPException(status_code=400, detail="month must be MM/YYYY or YYYY-MM (e.g., 01/2027)")
+    info = fleet_manager.preload_slot_matrix(
+        month_str=clean,
+        vac_ids=req.vac_ids,
+        visa_types=req.visa_types,
+    )
+    return {"success": True, **info}
 
 
 # ── GVC Session & Dual-Mode Auth Endpoints ─────────────────────────────────────

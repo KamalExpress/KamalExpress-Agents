@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 from .db import (
     get_system_setting,
@@ -61,12 +61,50 @@ TRANSIENT_BOOKING_ERROR_TOKENS = (
 )
 
 
+SLOT_TAKEN_ERROR_TOKENS = (
+    "slot",
+    "taken",
+    "unavailable",
+    "capacity",
+    "already booked",
+    "no longer available",
+    "full",
+)
+
+VAC_MISMATCH_ERROR_TOKENS = (
+    "vac",
+    "center",
+    "centre",
+    "location",
+    "jurisdiction",
+    "mismatch",
+    "different vac",
+    "invalid vac",
+)
+
+
 def is_transient_booking_error(message: Optional[str]) -> bool:
     """Return True if a booking failure is transient and the client should be re-queued."""
     if not message:
         return False
     lower = str(message).lower()
     return any(tok in lower for tok in TRANSIENT_BOOKING_ERROR_TOKENS)
+
+
+def is_slot_taken_error(message: Optional[str]) -> bool:
+    """Return True if GVC rejected submission because the targeted slot was taken/exhausted."""
+    if not message:
+        return False
+    lower = str(message).lower()
+    return any(tok in lower for tok in SLOT_TAKEN_ERROR_TOKENS)
+
+
+def is_vac_mismatch_error(message: Optional[str]) -> bool:
+    """Return True if GVC rejected submission due to an account VAC/center mismatch."""
+    if not message:
+        return False
+    lower = str(message).lower()
+    return any(tok in lower for tok in VAC_MISMATCH_ERROR_TOKENS)
 
 
 async def execute_booking(
@@ -89,6 +127,9 @@ async def execute_booking(
     record_steps: bool = True,
     max_otp_attempts: int = 3,
     otp_timeout_override: Optional[float] = None,
+    reserve_next_slot_fn: Optional[Callable[[Set[str]], Optional[Any]]] = None,
+    release_slot_fn: Optional[Callable[[str, bool], None]] = None,
+    max_slot_fallback_attempts: int = 4,
 ) -> Dict[str, Any]:
     """
     Execute the complete booking strike (OTP trigger/capture + concurrent reCAPTCHA +
@@ -239,6 +280,8 @@ async def execute_booking(
     if not otp_code:
         if captcha_task and not captcha_task.done():
             captcha_task.cancel()
+        if release_slot_fn is not None and slot_id:
+            release_slot_fn(str(slot_id), False)
         if record_steps:
             record_booking_step(
                 client_id=client.id,
@@ -269,6 +312,8 @@ async def execute_booking(
             "success": False,
             "status": "OTP_TIMEOUT",
             "requeued": True,
+            "final_slot_id": str(slot_id),
+            "slot_released": release_slot_fn is not None,
             "error": f"OTP verification timed out after {max_otp_attempts} attempts for SIM {masked_sim}. Returned to queue.",
         }
 
@@ -283,31 +328,132 @@ async def execute_booking(
     if account_id:
         record_worker_task(account_id)
 
-    # Submit final booking using actual open slot VAC (supports flexible VAC fallback)
-    result = await driver.submit_booking(
-        applicant=client,
-        slot_id=slot_id,
-        target_date=target_date,
-        target_time=target_time,
-        otp_code=otp_code,
-        vac_id=vac_id_str,
-        visa_type=visa_str,
-        recaptcha_token=recaptcha_token,
-    )
+    async def _solve_fresh_captcha() -> Optional[str]:
+        if getattr(driver, "captcha_solver", None) and getattr(driver.captcha_solver, "enabled", False):
+            try:
+                return await asyncio.wait_for(
+                    driver.captcha_solver.solve_recaptcha_v2(
+                        getattr(driver, "sitekey", "6LcnlCoUAAAAAJLjWXXaByTFyuOLf4K0gGu5r3d2"),
+                        f"{driver.base_url}/appointments/add",
+                    ),
+                    timeout=15.0,
+                )
+            except Exception as cap_err:
+                logger.warning(f"[booking_engine] Fresh reCAPTCHA retry warning: {cap_err}")
+        return None
+
+    # Submit final booking with:
+    #   1. Zero-overhead Attempt 1 (skips PUT /api/v1/user)
+    #   2. Lazy Account VAC Sync on VAC-mismatch rejection (reuses same valid 5-min OTP)
+    #   3. Multi-Slot Candidate Fallback on Slot-Taken rejection (reuses same valid 5-min OTP)
+    current_slot_id = str(slot_id)
+    current_date = target_date
+    current_time = target_time
+    current_vac_id = vac_id_str
+    current_vac_name = vac_name
+    tried_slot_ids: Set[str] = {current_slot_id}
+    vac_synced_once = False
+    slot_attempts = 0
+    max_fallbacks = max(1, int(max_slot_fallback_attempts or 1))
+    result = None
+
+    while True:
+        slot_attempts += 1
+        result = await driver.submit_booking(
+            applicant=client,
+            slot_id=current_slot_id,
+            target_date=current_date,
+            target_time=current_time,
+            otp_code=otp_code,
+            vac_id=current_vac_id,
+            visa_type=visa_str,
+            recaptcha_token=recaptcha_token,
+        )
+        if result.success:
+            break
+
+        # Lazy VAC Sync: only triggered if GVC rejects with a VAC/center mismatch error
+        if (
+            not vac_synced_once
+            and is_vac_mismatch_error(result.message)
+            and callable(getattr(driver, "ensure_account_vac", None))
+        ):
+            vac_synced_once = True
+            _emit(
+                f"[VAC SYNC] GVC rejected booking with VAC mismatch for Client #{client.id} ({result.message}). "
+                f"Lazily syncing operator '{persona}' profile to VAC {current_vac_id} and retrying with same valid OTP...",
+                level="WARNING",
+                category="BOOKING",
+                details={"vac_id": current_vac_id, "slot_id": current_slot_id},
+            )
+            sync_res = await driver.ensure_account_vac(current_vac_id)
+            if isinstance(sync_res, dict) and sync_res.get("success"):
+                recaptcha_token = await _solve_fresh_captcha()
+                # Do not count a VAC profile sync retry against the candidate-slot fallback budget
+                slot_attempts -= 1
+                continue
+            _emit(
+                f"[WARNING] Lazy VAC sync to VAC {current_vac_id} failed for operator '{persona}': {(sync_res or {}).get('error')}",
+                level="WARNING",
+                category="BOOKING",
+            )
+
+        # Multi-Slot Candidate Fallback: on Slot Taken / Unavailable, pivot to next open slot reusing same OTP
+        if (
+            is_slot_taken_error(result.message)
+            and reserve_next_slot_fn is not None
+            and slot_attempts < max_fallbacks
+        ):
+            if current_slot_id and current_slot_id != "0":
+                mark_hot_slot_consumed(current_slot_id)
+            if release_slot_fn is not None:
+                release_slot_fn(current_slot_id, True)
+
+            next_slot = reserve_next_slot_fn(tried_slot_ids)
+            if next_slot is not None:
+                prev_slot_id = current_slot_id
+                current_slot_id = str(getattr(next_slot, "slot_id", ""))
+                current_date = str(getattr(next_slot, "date", current_date))
+                current_time = str(getattr(next_slot, "time", current_time))
+                current_vac_id = str(getattr(next_slot, "vac_id", None) or current_vac_id)
+                current_vac_name = GVC_VACS.get(current_vac_id, {}).get("name", f"VAC {current_vac_id}")
+                tried_slot_ids.add(current_slot_id)
+                _emit(
+                    f"[SLOT FALLBACK] Slot {prev_slot_id} was taken ({result.message}). "
+                    f"Operator '{persona}' pivoting Client #{client.id} to Slot {current_slot_id} "
+                    f"({current_date} {current_time} at {current_vac_name}) reusing valid OTP "
+                    f"(Candidate {slot_attempts + 1}/{max_fallbacks})...",
+                    level="WARNING",
+                    category="BOOKING",
+                    details={"prev_slot_id": prev_slot_id, "next_slot_id": current_slot_id, "date": current_date, "time": current_time},
+                )
+                recaptcha_token = await _solve_fresh_captcha()
+                continue
+            # No alternative slot available; already marked current_slot_id consumed above
+            current_slot_id = ""
+        break
 
     if result.success:
-        if slot_id and str(slot_id) != "0":
-            mark_hot_slot_consumed(str(slot_id))
+        if current_slot_id and str(current_slot_id) != "0":
+            mark_hot_slot_consumed(str(current_slot_id))
+        if release_slot_fn is not None and current_slot_id:
+            release_slot_fn(str(current_slot_id), True)
         if record_steps:
             record_booking_step(
                 client_id=client.id,
                 step_number=7,
                 step_name="Captcha & Booking Submit",
                 status="PASSED",
-                summary=f"Booking submitted for Slot ID {slot_id} at {vac_name} ({target_date} {target_time}).",
+                summary=f"Booking submitted for Slot ID {current_slot_id} at {current_vac_name} ({current_date} {current_time}).",
                 account_id=account_id,
                 worker_name=persona,
-                details={"slot_id": slot_id, "vac_id": vac_id_str, "reference": result.reference_number},
+                details={
+                    "slot_id": current_slot_id,
+                    "vac_id": current_vac_id,
+                    "reference": result.reference_number,
+                    "slot_attempts": slot_attempts,
+                    "vac_synced": vac_synced_once,
+                },
             )
         conf_path = save_raw_confirmation(
             client_id=client.id,
@@ -321,9 +467,9 @@ async def execute_booking(
             client_id=client.id,
             status="BOOKED",
             booking_reference=result.reference_number,
-            booked_date=target_date,
-            booked_time=target_time,
-            notes=f"Booked ({triggered_by}) by {persona} (Account: {account_email}, VAC {vac_id_str}, Match: {match_tier}).",
+            booked_date=current_date,
+            booked_time=current_time,
+            notes=f"Booked ({triggered_by}) by {persona} (Account: {account_email}, VAC {current_vac_id}, Match: {match_tier}).",
             raw_confirmation_path=conf_path,
             booked_by_account_id=account_id,
             booked_by_worker_name=persona,
@@ -338,7 +484,7 @@ async def execute_booking(
                 summary=f"ARN {result.reference_number} captured; saved {conf_path}.",
                 account_id=account_id,
                 worker_name=persona,
-                details={"arn": result.reference_number, "confirmation_path": conf_path, "vac_id": vac_id_str},
+                details={"arn": result.reference_number, "confirmation_path": conf_path, "vac_id": current_vac_id},
             )
         try:
             from .reports import archive_client_report_markdown
@@ -348,10 +494,10 @@ async def execute_booking(
 
         _emit(
             f"[SUCCESS] BOOKING SUCCESSFUL! Ref: {result.reference_number} for {client.first_name} {client.last_name} "
-            f"by Operator {persona} at {vac_name} ({visa_label}) on {target_date} {target_time}!",
+            f"by Operator {persona} at {current_vac_name} ({visa_label}) on {current_date} {current_time}!",
             level="SUCCESS",
             category="BOOKING",
-            details={"arn": result.reference_number, "client_id": client.id, "slot": target_date, "cost_pkr": rate_booking},
+            details={"arn": result.reference_number, "client_id": client.id, "slot": current_date, "cost_pkr": rate_booking},
         )
         return {
             "success": True,
@@ -359,14 +505,21 @@ async def execute_booking(
             "client_id": client.id,
             "client_name": f"{client.first_name} {client.last_name}",
             "reference_number": result.reference_number,
-            "slot_date": target_date,
-            "slot_time": target_time,
+            "slot_date": current_date,
+            "slot_time": current_time,
+            "vac_id": current_vac_id,
+            "final_slot_id": current_slot_id,
+            "slot_attempts": slot_attempts,
+            "vac_synced": vac_synced_once,
+            "slot_released": release_slot_fn is not None,
             "worker_name": persona,
             "confirmation_path": conf_path,
-            "message": f"Appointment booked successfully (Ref: {result.reference_number}) on {target_date} {target_time}!",
+            "message": f"Appointment booked successfully (Ref: {result.reference_number}) on {current_date} {current_time}!",
         }
 
-    # Booking submission failed: distinguish transient errors (re-queue) from permanent errors (FAILED)
+    # Booking submission failed: release active reservation & distinguish transient (re-queue) vs permanent (FAILED)
+    if release_slot_fn is not None and current_slot_id:
+        release_slot_fn(str(current_slot_id), is_slot_taken_error(result.message))
     if account_id:
         record_worker_error(account_id)
     if record_steps:
@@ -375,11 +528,11 @@ async def execute_booking(
             step_number=7,
             step_name="Captcha & Booking Submit",
             status="FAILED",
-            summary=f"Booking submission rejected for Slot ID {slot_id}.",
+            summary=f"Booking submission rejected for Slot ID {current_slot_id or slot_id}.",
             error_message=result.message or "Unknown booking submission failure",
             account_id=account_id,
             worker_name=persona,
-            details={"slot_id": slot_id, "vac_id": vac_id_str},
+            details={"slot_id": current_slot_id or slot_id, "vac_id": current_vac_id, "slot_attempts": slot_attempts, "vac_synced": vac_synced_once},
         )
     conf_path = save_raw_confirmation(
         client_id=client.id,
@@ -418,5 +571,9 @@ async def execute_booking(
         "success": False,
         "status": "TRANSIENT_FAILED" if transient else "FAILED",
         "requeued": transient,
+        "final_slot_id": current_slot_id or str(slot_id),
+        "slot_attempts": slot_attempts,
+        "vac_synced": vac_synced_once,
+        "slot_released": release_slot_fn is not None,
         "error": f"GVC Portal Booking Error: {result.message}",
     }
